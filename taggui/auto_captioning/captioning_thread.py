@@ -11,6 +11,7 @@ import traceback
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
 from PySide6.QtCore import QModelIndex, QThread, Qt, Signal
+import torch
 
 from auto_captioning.auto_captioning_model import AutoCaptioningModel
 from auto_captioning.models_list import get_model_class
@@ -159,6 +160,11 @@ class CaptioningThread(QThread):
         return image, image_index, image_prompt, model_inputs, error
 
     @staticmethod
+    def is_gpu_memory_error(error: Exception) -> bool:
+        return (isinstance(error, torch.cuda.OutOfMemoryError)
+                or 'out of memory' in str(error).lower())
+
+    @staticmethod
     def report_image_error(image: Image, error: Exception) -> None:
         if isinstance(error, UnidentifiedImageError):
             print(f'Skipping {image.path.name} because its file format is '
@@ -232,8 +238,28 @@ class CaptioningThread(QThread):
         if not valid_entries:
             return captioned_count, skipped_count
         start_time = perf_counter()
-        captions = model.generate_captions_batch(
-            [entry[3] for entry in valid_entries])
+        try:
+            captions = model.generate_captions_batch(
+                [entry[3] for entry in valid_entries])
+        except Exception as exception:
+            # A failed batch (e.g. a GPU out-of-memory error) must not stop
+            # the whole run: free cached GPU memory and retry the images one
+            # at a time so only the offending image(s) are skipped.
+            if self.is_gpu_memory_error(exception):
+                torch.cuda.empty_cache()
+            error_traceback = ''.join(traceback.format_exception(exception))
+            print(f'Batch inference failed, retrying its '
+                  f'{len(valid_entries)} image(s) one at a time:\n'
+                  f'{error_traceback}')
+            for offset, entry in enumerate(valid_entries):
+                image, image_index, image_prompt, model_inputs, _ = entry
+                captioned, skipped = self.process_image(
+                    model, image, image_index, image_prompt, model_inputs,
+                    None, caption_position, processed_start_index + offset,
+                    are_multiple_images_selected)
+                captioned_count += captioned
+                skipped_count += skipped
+            return captioned_count, skipped_count
         duration = perf_counter() - start_time
         for offset, (entry, caption_tuple) in enumerate(
                 zip(valid_entries, captions)):
