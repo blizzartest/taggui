@@ -1,13 +1,12 @@
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal, Slot
-from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import (QDialog, QDoubleSpinBox, QHBoxLayout,
-                               QHeaderView, QLabel, QListWidget, QPushButton,
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal, Slot
+from PySide6.QtGui import QIcon, QImageReader, QPixmap
+from PySide6.QtWidgets import (QDialog, QDoubleSpinBox, QHBoxLayout, QLabel,
+                               QListWidget, QListWidgetItem, QPushButton,
                                QScrollArea, QSizePolicy, QSpinBox,
-                               QSplitter, QTableWidget, QTableWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QSplitter, QVBoxLayout, QWidget)
 
 from models.image_list_model import ImageListModel
 from utils.image import Image
@@ -20,6 +19,15 @@ MIN_SCORE_SETTINGS_KEY = 'similar_images_min_score'
 MAX_RESULTS_SETTINGS_KEY = 'similar_images_max_results'
 GEOMETRY_SETTINGS_KEY = 'find_similar_images_dialog_geometry'
 PREVIEW_MAX_SIZE = 480
+# The results grid aims for cells of at least this width; the actual cell
+# size scales with the window width so that the grid always fills it.
+MIN_CELL_WIDTH = 140
+GRID_SPACING = 8
+SCORE_TEXT_HEIGHT = 24
+# Thumbnails are loaded once at this size; Qt scales them down to the
+# current grid cell size when rendering, so resizing the window does not
+# require reloading the images.
+THUMBNAIL_LOAD_SIZE = 256
 
 
 def load_saved_tag_weights(settings) -> dict[str, float]:
@@ -30,6 +38,18 @@ def load_saved_tag_weights(settings) -> dict[str, float]:
         return {tag: float(weight) for tag, weight in weights.items()}
     except (ValueError, TypeError):
         return {}
+
+
+def load_thumbnail_icon(path: Path, size: int) -> QIcon | None:
+    """Load a scaled-down thumbnail of an image file, or None for files
+    that cannot be read as an image (e.g. videos)."""
+    reader = QImageReader(str(path))
+    reader.setAutoTransform(True)
+    reader.setScaledSize(QSize(size, size))
+    image = reader.read()
+    if image.isNull():
+        return None
+    return QIcon(QPixmap.fromImage(image))
 
 
 class WheelEventIgnorer(QObject):
@@ -72,6 +92,7 @@ class FindSimilarImagesDialog(QDialog):
         self.idf_weights = get_tag_idf_weights(self.tag_index)
         self.saved_tag_weights = load_saved_tag_weights(self.settings)
         self.results = []
+        self.thumbnail_icons: dict[Path, QIcon | None] = {}
         self.setWindowTitle('Find Similar Images')
         self.setMinimumSize(900, 600)
 
@@ -79,7 +100,7 @@ class FindSimilarImagesDialog(QDialog):
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(10)
         layout.addWidget(self.create_main_splitter())
-        layout.addWidget(self.create_results_table())
+        layout.addWidget(self.create_results_list())
         self.status_label = QLabel()
         layout.addWidget(self.status_label)
         layout.addLayout(self.create_buttons_layout())
@@ -173,29 +194,39 @@ class FindSimilarImagesDialog(QDialog):
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation))
 
-    def create_results_table(self) -> QTableWidget:
-        self.results_table = QTableWidget(0, 3)
-        self.results_table.setHorizontalHeaderLabels(
-            ['File Name', 'Score', 'Shared Tags'])
-        self.results_table.verticalHeader().setVisible(False)
-        self.results_table.setEditTriggers(
-            QTableWidget.EditTrigger.NoEditTriggers)
-        self.results_table.setSelectionBehavior(
-            QTableWidget.SelectionBehavior.SelectRows)
-        self.results_table.setSelectionMode(
-            QTableWidget.SelectionMode.SingleSelection)
-        horizontal_header = self.results_table.horizontalHeader()
-        horizontal_header.setSectionResizeMode(
-            0, QHeaderView.ResizeMode.Stretch)
-        horizontal_header.setSectionResizeMode(
-            1, QHeaderView.ResizeMode.ResizeToContents)
-        horizontal_header.setSectionResizeMode(
-            2, QHeaderView.ResizeMode.ResizeToContents)
-        self.results_table.cellDoubleClicked.connect(
-            lambda row, _column: self.go_to_result_row(row))
-        self.results_table.itemSelectionChanged.connect(
+    def create_results_list(self) -> QListWidget:
+        """A scrollable grid of thumbnails with the similarity score shown
+        under each thumbnail."""
+        self.results_list = QListWidget()
+        self.results_list.setViewMode(QListWidget.ViewMode.IconMode)
+        self.results_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.results_list.setWordWrap(True)
+        self.results_list.setUniformItemSizes(True)
+        self.results_list.setSpacing(GRID_SPACING)
+        self.results_list.setSelectionMode(
+            QListWidget.SelectionMode.SingleSelection)
+        self.results_list.itemDoubleClicked.connect(self.go_to_result_item)
+        self.results_list.itemSelectionChanged.connect(
             self.update_go_to_image_button)
-        return self.results_table
+        self.update_grid_size()
+        return self.results_list
+
+    def update_grid_size(self):
+        """Scale the grid cells so that the results grid always fills the
+        available width, no matter the window size."""
+        viewport_width = max(self.results_list.viewport().width(),
+                             MIN_CELL_WIDTH + GRID_SPACING)
+        columns = max(1, viewport_width // (MIN_CELL_WIDTH + GRID_SPACING))
+        cell_width = max(MIN_CELL_WIDTH - GRID_SPACING,
+                        viewport_width // columns - GRID_SPACING)
+        self.results_list.setIconSize(
+            QSize(cell_width - GRID_SPACING, cell_width - GRID_SPACING))
+        self.results_list.setGridSize(
+            QSize(cell_width, cell_width + SCORE_TEXT_HEIGHT))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update_grid_size()
 
     def create_buttons_layout(self) -> QHBoxLayout:
         buttons_layout = QHBoxLayout()
@@ -252,7 +283,7 @@ class FindSimilarImagesDialog(QDialog):
                               self.max_results_spin_box.value())
 
     def update_results(self):
-        """Recompute the similar images and refill the results table."""
+        """Recompute the similar images and refill the results grid."""
         self.results = find_similar_images(
             self.tag_index, self.source_image.path,
             source_tags=self.source_image.tags,
@@ -260,15 +291,19 @@ class FindSimilarImagesDialog(QDialog):
             idf_weights=self.idf_weights,
             min_score=self.min_score_spin_box.value(),
             max_results=self.max_results_spin_box.value())
-        self.results_table.setRowCount(len(self.results))
-        for row, result in enumerate(self.results):
-            name_item = QTableWidgetItem(result.path.name)
-            name_item.setData(Qt.ItemDataRole.UserRole, result.path)
-            score_item = QTableWidgetItem(f'{result.score * 100:.1f}%')
-            shared_tags_item = QTableWidgetItem(', '.join(result.shared_tags))
-            self.results_table.setItem(row, 0, name_item)
-            self.results_table.setItem(row, 1, score_item)
-            self.results_table.setItem(row, 2, shared_tags_item)
+        self.results_list.clear()
+        for result in self.results:
+            icon = self.thumbnail_icons.get(result.path)
+            if icon is None and result.path not in self.thumbnail_icons:
+                icon = load_thumbnail_icon(result.path, THUMBNAIL_LOAD_SIZE)
+                self.thumbnail_icons[result.path] = icon
+            item = QListWidgetItem(f'{result.score * 100:.1f}%')
+            if icon is not None:
+                item.setIcon(icon)
+            item.setData(Qt.ItemDataRole.UserRole, result.path)
+            item.setToolTip(f'{result.path.name}\n'
+                            f'Shared tags: {", ".join(result.shared_tags)}')
+            self.results_list.addItem(item)
         self.status_label.setText(
             f'{len(self.results)} similar '
             f'{pluralize("image", len(self.results))} found.')
@@ -277,20 +312,17 @@ class FindSimilarImagesDialog(QDialog):
     @Slot()
     def update_go_to_image_button(self):
         self.go_to_image_button.setEnabled(
-            len(self.results_table.selectedIndexes()) > 0)
+            len(self.results_list.selectedItems()) > 0)
 
-    def go_to_result_row(self, row: int):
-        item = self.results_table.item(row, 0)
-        if item is not None:
-            self.jump_to_image_requested.emit(
-                item.data(Qt.ItemDataRole.UserRole))
+    @Slot(QListWidgetItem)
+    def go_to_result_item(self, item: QListWidgetItem):
+        self.jump_to_image_requested.emit(item.data(Qt.ItemDataRole.UserRole))
 
     @Slot()
     def go_to_selected_image(self):
-        selected_rows = {index.row()
-                         for index in self.results_table.selectedIndexes()}
-        if selected_rows:
-            self.go_to_result_row(min(selected_rows))
+        selected_items = self.results_list.selectedItems()
+        if selected_items:
+            self.go_to_result_item(selected_items[0])
 
     def done(self, result):
         self.settings.setValue(GEOMETRY_SETTINGS_KEY, self.saveGeometry())
