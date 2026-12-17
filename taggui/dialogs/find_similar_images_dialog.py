@@ -145,7 +145,6 @@ class FindSimilarImagesDialog(QDialog):
         self.tags_list = QListWidget()
         self.tags_list.currentRowChanged.connect(self.handle_tag_selected)
         panel_layout.addWidget(self.tags_list)
-        self.populate_tags_list()
 
         weight_layout = QHBoxLayout()
         self.weight_label = QLabel('Weight:')
@@ -211,6 +210,7 @@ class FindSimilarImagesDialog(QDialog):
         find_button = QPushButton('Find Similar Images')
         find_button.clicked.connect(self.update_results)
         panel_layout.addWidget(find_button)
+        self.populate_tags_list()
         return panel
 
     def create_preview_panel(self) -> QScrollArea:
