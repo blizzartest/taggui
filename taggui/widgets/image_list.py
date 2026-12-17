@@ -177,6 +177,7 @@ class ImageListView(QListView):
     directory_reload_requested = Signal()
     images_deleted = Signal(list)
     visible_source_rows_changed = Signal(set)
+    find_similar_images_requested = Signal()
 
     def __init__(self, parent, proxy_image_list_model: ProxyImageListModel,
                  tag_separator: str, image_width: int):
@@ -239,6 +240,10 @@ class ImageListView(QListView):
         self.open_image_action = self.addAction('Open Image in Default App')
         self.open_image_action.setShortcut('Ctrl+O')
         self.open_image_action.triggered.connect(self.open_image)
+        self.find_similar_images_action = self.addAction(
+            'Find Similar Images...')
+        self.find_similar_images_action.triggered.connect(
+            self.find_similar_images_requested.emit)
 
         self.context_menu = QMenu(self)
         self.context_menu.addAction('Select All Images', self.selectAll,
@@ -254,6 +259,7 @@ class ImageListView(QListView):
         self.context_menu.addAction(self.copy_images_action)
         self.context_menu.addAction(self.delete_images_action)
         self.context_menu.addAction(self.open_image_action)
+        self.context_menu.addAction(self.find_similar_images_action)
         self.selectionModel().selectionChanged.connect(
             self.update_context_menu_actions)
 
@@ -498,6 +504,7 @@ class ImageListView(QListView):
         self.copy_images_action.setText(copy_images_action_name)
         self.delete_images_action.setText(delete_images_action_name)
         self.open_image_action.setVisible(selected_image_count == 1)
+        self.find_similar_images_action.setVisible(selected_image_count == 1)
 
 
 class ImageList(QDockWidget):
