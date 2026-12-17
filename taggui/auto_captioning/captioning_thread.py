@@ -11,6 +11,7 @@ import traceback
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
 from PySide6.QtCore import QModelIndex, QThread, Qt, Signal
+import torch
 
 from auto_captioning.auto_captioning_model import AutoCaptioningModel
 from auto_captioning.models_list import get_model_class
@@ -146,11 +147,15 @@ class CaptioningThread(QThread):
     def get_model_inputs_result(self, model,
                                 image_index: QModelIndex) -> tuple:
         """Get the image, image prompt, model inputs, and loading error (if
-        any) for an image. Safe to call from a worker thread."""
-        image: Image = self.image_list_model.data(image_index,
-                                                  Qt.ItemDataRole.UserRole)
-        image_prompt = model.get_image_prompt(image)
+        any) for an image. Safe to call from a worker thread. Never raises:
+        any error is returned in the tuple so that one bad image cannot stop
+        the whole run."""
+        image = None
+        image_prompt = None
         try:
+            image = self.image_list_model.data(image_index,
+                                               Qt.ItemDataRole.UserRole)
+            image_prompt = model.get_image_prompt(image)
             model_inputs = model.get_model_inputs(image_prompt, image)
             error = None
         except Exception as exception:
@@ -159,19 +164,31 @@ class CaptioningThread(QThread):
         return image, image_index, image_prompt, model_inputs, error
 
     @staticmethod
-    def report_image_error(image: Image, error: Exception) -> None:
+    def is_gpu_memory_error(error: Exception) -> bool:
+        return (isinstance(error, torch.cuda.OutOfMemoryError)
+                or 'out of memory' in str(error).lower())
+
+    @staticmethod
+    def report_image_error(image: Image | None, error: Exception,
+                           image_index: QModelIndex | None = None) -> None:
+        if image is not None:
+            name = image.path.name
+        elif image_index is not None:
+            name = f'image at row {image_index.row()}'
+        else:
+            name = 'an image'
         if isinstance(error, UnidentifiedImageError):
-            print(f'Skipping {image.path.name} because its file format is '
+            print(f'Skipping {name} because its file format is '
                   'not supported or it is a corrupted image.')
         elif isinstance(error, DecompressionBombError):
-            print(f'Skipping {image.path.name} because its pixel size '
+            print(f'Skipping {name} because its pixel size '
                   'exceeds the decompression bomb limit.')
         elif isinstance(error, FileNotFoundError):
-            print(f'Skipping {image.path.name} because it could not be '
+            print(f'Skipping {name} because it could not be '
                   'found.')
         else:
             error_traceback = ''.join(traceback.format_exception(error))
-            print(f'Skipping {image.path.name} because an error occurred '
+            print(f'Skipping {name} because an error occurred '
                   f'while processing it:\n{error_traceback}')
 
     def emit_caption(self, image: Image, image_index: QModelIndex,
@@ -203,7 +220,7 @@ class CaptioningThread(QThread):
             caption, console_output_caption = model.generate_caption(
                 model_inputs, image_prompt)
         except Exception as exception:
-            self.report_image_error(image, exception)
+            self.report_image_error(image, exception, image_index)
             return False, True
         if processed_index == 0 and not are_multiple_images_selected:
             self.clear_console_text_edit_requested.emit()
@@ -227,13 +244,33 @@ class CaptioningThread(QThread):
             if entry[4] is None:
                 valid_entries.append(entry)
             else:
-                self.report_image_error(entry[0], entry[4])
+                self.report_image_error(entry[0], entry[4], entry[1])
                 skipped_count += 1
         if not valid_entries:
             return captioned_count, skipped_count
         start_time = perf_counter()
-        captions = model.generate_captions_batch(
-            [entry[3] for entry in valid_entries])
+        try:
+            captions = model.generate_captions_batch(
+                [entry[3] for entry in valid_entries])
+        except Exception as exception:
+            # A failed batch (e.g. a GPU out-of-memory error) must not stop
+            # the whole run: free cached GPU memory and retry the images one
+            # at a time so only the offending image(s) are skipped.
+            if self.is_gpu_memory_error(exception):
+                torch.cuda.empty_cache()
+            error_traceback = ''.join(traceback.format_exception(exception))
+            print(f'Batch inference failed, retrying its '
+                  f'{len(valid_entries)} image(s) one at a time:\n'
+                  f'{error_traceback}')
+            for offset, entry in enumerate(valid_entries):
+                image, image_index, image_prompt, model_inputs, _ = entry
+                captioned, skipped = self.process_image(
+                    model, image, image_index, image_prompt, model_inputs,
+                    None, caption_position, processed_start_index + offset,
+                    are_multiple_images_selected)
+                captioned_count += captioned
+                skipped_count += skipped
+            return captioned_count, skipped_count
         duration = perf_counter() - start_time
         for offset, (entry, caption_tuple) in enumerate(
                 zip(valid_entries, captions)):
@@ -283,26 +320,31 @@ class CaptioningThread(QThread):
         image_indices = self.selected_image_indices
         next_submission_index = 0
         futures = deque()
-        with ThreadPoolExecutor(max_workers=PREFETCH_WORKER_COUNT) as pool:
-            while (next_submission_index < len(image_indices)
-                   and len(futures) < MAX_IN_FLIGHT_PREFETCHES):
-                futures.append(pool.submit(self.get_model_inputs_result,
-                                            model,
-                                            image_indices[
-                                                next_submission_index]))
-                next_submission_index += 1
-            while futures:
-                entry = futures.popleft().result()
-                if self.is_canceled or self.is_prefetch_aborted:
-                    return
-                if not self.put_queue_entry(queue, entry):
-                    return
-                if next_submission_index < len(image_indices):
-                    futures.append(
-                        pool.submit(self.get_model_inputs_result, model,
-                                    image_indices[next_submission_index]))
+        try:
+            with ThreadPoolExecutor(max_workers=PREFETCH_WORKER_COUNT) as pool:
+                while (next_submission_index < len(image_indices)
+                       and len(futures) < MAX_IN_FLIGHT_PREFETCHES):
+                    futures.append(pool.submit(self.get_model_inputs_result,
+                                                model,
+                                                image_indices[
+                                                    next_submission_index]))
                     next_submission_index += 1
-        self.put_queue_entry(queue, None)
+                while futures:
+                    entry = futures.popleft().result()
+                    if self.is_canceled or self.is_prefetch_aborted:
+                        return
+                    if not self.put_queue_entry(queue, entry):
+                        return
+                    if next_submission_index < len(image_indices):
+                        futures.append(
+                            pool.submit(self.get_model_inputs_result, model,
+                                        image_indices[next_submission_index]))
+                        next_submission_index += 1
+        except Exception:
+            # Never leave the consumer waiting for the sentinel entry.
+            traceback.print_exc()
+        finally:
+            self.put_queue_entry(queue, None)
 
     def run_parallel_captioning(self, model, caption_position: CaptionPosition,
                                 batch_size: int) -> tuple[int, int]:
