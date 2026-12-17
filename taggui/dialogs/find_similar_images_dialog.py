@@ -93,12 +93,17 @@ class FindSimilarImagesDialog(QDialog):
         super().__init__(parent)
         self.image_list_model = image_list_model
         self.source_image = source_image
+        self.current_source_path = source_image.path
+        self.current_source_tags = list(source_image.tags)
+        self.previewed_path = source_image.path
         self.settings = get_settings()
         self.tag_index = image_list_model.tag_index
         self.idf_weights = get_tag_idf_weights(self.tag_index)
         self.saved_tag_weights = load_saved_tag_weights(self.settings)
         self.results = []
         self.thumbnail_icons: dict[Path, QIcon | None] = {}
+        self.images_by_path = {image.path: image
+                               for image in image_list_model.images}
         self.setWindowTitle('Find Similar Images')
         self.setMinimumSize(900, 600)
 
@@ -127,14 +132,13 @@ class FindSimilarImagesDialog(QDialog):
         panel = QWidget()
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(0, 0, 0, 0)
-        source_label = QLabel(f'Tags of {self.source_image.path.name}')
-        source_label.setWordWrap(True)
-        panel_layout.addWidget(source_label)
+        self.source_label = QLabel()
+        self.source_label.setWordWrap(True)
+        panel_layout.addWidget(self.source_label)
         self.tags_list = QListWidget()
-        for tag in self.source_image.tags:
-            self.tags_list.addItem(tag)
         self.tags_list.currentRowChanged.connect(self.handle_tag_selected)
         panel_layout.addWidget(self.tags_list)
+        self.populate_tags_list()
 
         weight_layout = QHBoxLayout()
         self.weight_label = QLabel('Weight:')
@@ -184,14 +188,18 @@ class FindSimilarImagesDialog(QDialog):
         self.preview_label.setSizePolicy(QSizePolicy.Policy.Ignored,
                                          QSizePolicy.Policy.Ignored)
         scroll_area.setWidget(self.preview_label)
-        self.set_preview_pixmap()
+        self.set_preview_pixmap(self.previewed_path)
         return scroll_area
 
-    def set_preview_pixmap(self):
-        pixmap = QPixmap(str(self.source_image.path))
-        if pixmap.isNull() and self.source_image.thumbnail is not None:
-            pixmap = self.source_image.thumbnail.pixmap(
-                PREVIEW_MAX_SIZE, PREVIEW_MAX_SIZE)
+    def set_preview_pixmap(self, path: Path):
+        """Show the given image in the large preview. This is purely visual;
+        it does not change which image is used as the search source."""
+        pixmap = QPixmap(str(path))
+        if pixmap.isNull():
+            image = self.images_by_path.get(path)
+            if image is not None and image.thumbnail is not None:
+                pixmap = image.thumbnail.pixmap(
+                    PREVIEW_MAX_SIZE, PREVIEW_MAX_SIZE)
         if pixmap.isNull():
             self.preview_label.setText('No preview available')
             return
@@ -213,7 +221,7 @@ class FindSimilarImagesDialog(QDialog):
             QListWidget.SelectionMode.SingleSelection)
         self.results_list.itemDoubleClicked.connect(self.go_to_result_item)
         self.results_list.itemSelectionChanged.connect(
-            self.update_go_to_image_button)
+            self.handle_result_selected)
         self.update_grid_size()
         return self.results_list
 
@@ -234,8 +242,25 @@ class FindSimilarImagesDialog(QDialog):
         super().resizeEvent(event)
         self.update_grid_size()
 
+    def populate_tags_list(self):
+        """Fill the tag list with the tags of the current search source."""
+        self.source_label.setText(
+            f'Tags of {self.current_source_path.name}')
+        self.tags_list.clear()
+        for tag in self.current_source_tags:
+            self.tags_list.addItem(tag)
+        self.weight_spin_box.setEnabled(False)
+        self.weight_label.setText('Weight:')
+
     def create_buttons_layout(self) -> QHBoxLayout:
         buttons_layout = QHBoxLayout()
+        show_original_button = QPushButton('Show Original')
+        show_original_button.clicked.connect(self.show_original_image)
+        buttons_layout.addWidget(show_original_button)
+        find_for_current_button = QPushButton('Find Similar for This Image')
+        find_for_current_button.clicked.connect(
+            self.find_similar_for_current_image)
+        buttons_layout.addWidget(find_for_current_button)
         buttons_layout.addStretch()
         self.go_to_image_button = QPushButton('Go to Image')
         self.go_to_image_button.setEnabled(False)
@@ -295,8 +320,8 @@ class FindSimilarImagesDialog(QDialog):
     def update_results(self):
         """Recompute the similar images and refill the results grid."""
         self.results = find_similar_images(
-            self.tag_index, self.source_image.path,
-            source_tags=self.source_image.tags,
+            self.tag_index, self.current_source_path,
+            source_tags=self.current_source_tags,
             user_tag_weights=self.get_current_tag_weights(),
             idf_weights=self.idf_weights,
             min_score=self.min_score_spin_box.value(),
@@ -317,13 +342,42 @@ class FindSimilarImagesDialog(QDialog):
         self.status_label.setText(
             f'{len(self.results)} similar '
             f'{pluralize("image", len(self.results))} found.')
-        self.update_go_to_image_button()
+        self.handle_result_selected()
 
     @Slot()
-    def update_go_to_image_button(self):
-        has_selection = len(self.results_list.selectedItems()) > 0
+    def handle_result_selected(self):
+        """Show the selected result in the large preview and update the
+        buttons that act on the selection."""
+        selected_items = self.results_list.selectedItems()
+        has_selection = len(selected_items) > 0
         self.go_to_image_button.setEnabled(has_selection)
         self.open_image_button.setEnabled(has_selection)
+        if has_selection:
+            self.previewed_path = selected_items[0].data(
+                Qt.ItemDataRole.UserRole)
+            self.set_preview_pixmap(self.previewed_path)
+
+    @Slot()
+    def show_original_image(self):
+        """Show the original source image in the large preview again."""
+        self.previewed_path = self.source_image.path
+        self.set_preview_pixmap(self.previewed_path)
+
+    @Slot()
+    def find_similar_for_current_image(self):
+        """Use the image currently shown in the preview as the new search
+        source. Only the tags are used; the preview itself is unchanged."""
+        if self.previewed_path == self.current_source_path:
+            return
+        tags = self.tag_index.get(self.previewed_path, [])
+        if not tags:
+            self.status_label.setText(
+                'The image shown in the preview has no tags.')
+            return
+        self.current_source_path = self.previewed_path
+        self.current_source_tags = list(tags)
+        self.populate_tags_list()
+        self.update_results()
 
     @Slot(QListWidgetItem)
     def go_to_result_item(self, item: QListWidgetItem):
