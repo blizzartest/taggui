@@ -1,4 +1,5 @@
 import json
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QUrl, Signal, Slot
@@ -10,7 +11,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
                                QSplitter, QVBoxLayout, QWidget)
 
 from models.image_list_model import ImageListModel
-from utils.clip_tags import compute_clip_relatedness
+from utils.clip_tags import compute_clip_relatedness, is_model_loaded
 from utils.image import Image
 from utils.settings import get_settings
 from utils.similar_images import (compute_cooccurrence_relatedness,
@@ -93,6 +94,7 @@ class FindSimilarImagesDialog(QDialog):
     """
 
     jump_to_image_requested = Signal(Path)
+    clip_related_ready = Signal(object, object)
 
     def __init__(self, parent, image_list_model: ImageListModel,
                  source_image: Image):
@@ -108,6 +110,8 @@ class FindSimilarImagesDialog(QDialog):
         self.saved_tag_weights = load_saved_tag_weights(self.settings)
         self.results = []
         self.related_tags_cache: dict[tuple, dict] = {}
+        self.clip_load_in_progress = False
+        self.clip_related_ready.connect(self.handle_clip_related_ready)
         self.thumbnail_icons: dict[Path, QIcon | None] = {}
         self.images_by_path = {image.path: image
                                for image in image_list_model.images}
@@ -203,7 +207,7 @@ class FindSimilarImagesDialog(QDialog):
         self.related_method_combo_box.currentTextChanged.connect(
             self.save_controls)
         self.related_method_combo_box.currentTextChanged.connect(
-            lambda _: self.update_results())
+            lambda _: self.handle_related_method_changed())
         related_layout.addWidget(self.related_method_combo_box)
         panel_layout.addLayout(related_layout)
 
@@ -354,10 +358,49 @@ class FindSimilarImagesDialog(QDialog):
         self.settings.setValue(RELATED_METHOD_SETTINGS_KEY,
                               self.related_method_combo_box.currentText())
 
+    @Slot()
+    def handle_related_method_changed(self):
+        self.update_results()
+        if self.related_method_combo_box.currentText() == 'CLIP':
+            self.maybe_start_clip_load()
+
+    def maybe_start_clip_load(self):
+        """Start loading the CLIP model in the background (downloading it on
+        first use) so that the interface stays responsive and the status
+        label shows what is happening."""
+        if (self.related_method_combo_box.currentText() != 'CLIP'
+                or is_model_loaded() or self.clip_load_in_progress):
+            return
+        self.clip_load_in_progress = True
+        self.status_label.setText(
+            'Loading CLIP model (first use downloads ~600 MB)...')
+        QApplication.processEvents()
+        source_path = self.current_source_path
+        source_tags = list(self.current_source_tags)
+        all_tags = {tag for tags in self.tag_index.values() for tag in tags}
+
+        def worker():
+            try:
+                result = compute_clip_relatedness(source_tags, all_tags)
+                self.clip_related_ready.emit(source_path, result)
+            except Exception as error:
+                self.clip_related_ready.emit(source_path, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(object, object)
+    def handle_clip_related_ready(self, source_path, result):
+        self.clip_load_in_progress = False
+        if isinstance(result, Exception):
+            self.status_label.setText(f'CLIP failed: {result}')
+            return
+        self.related_tags_cache[(source_path, 'CLIP')] = result
+        self.update_results()
+
     def get_related_tags(self) -> dict | None:
         """Compute (or reuse the cached) related-tag map for the current
         search source, using the selected method. Returns None when the
-        related-tag strength is 0."""
+        related-tag strength is 0 or the CLIP model is not loaded yet."""
         strength = self.related_strength_spin_box.value()
         if strength <= 0:
             return None
@@ -366,12 +409,17 @@ class FindSimilarImagesDialog(QDialog):
         if cache_key in self.related_tags_cache:
             return self.related_tags_cache[cache_key]
         if method == 'CLIP':
-            self.status_label.setText('Loading CLIP model...')
-            QApplication.processEvents()
+            if not is_model_loaded():
+                self.maybe_start_clip_load()
+                return None
             all_tags = {tag for tags in self.tag_index.values()
                         for tag in tags}
-            related_tags = compute_clip_relatedness(self.current_source_tags,
-                                                     all_tags)
+            try:
+                related_tags = compute_clip_relatedness(
+                    self.current_source_tags, all_tags)
+            except Exception as error:
+                self.status_label.setText(f'CLIP failed: {error}')
+                return None
         else:
             related_tags = compute_cooccurrence_relatedness(
                 self.tag_index, self.current_source_tags)
@@ -422,8 +470,9 @@ class FindSimilarImagesDialog(QDialog):
 
     @Slot()
     def show_original_image(self):
-        """Show the original source image in the large preview again."""
-        self.previewed_path = self.source_image.path
+        """Show the image that is currently used as the search source in the
+        large preview again."""
+        self.previewed_path = self.current_source_path
         self.set_preview_pixmap(self.previewed_path)
 
     @Slot()

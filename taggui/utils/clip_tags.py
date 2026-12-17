@@ -34,6 +34,11 @@ def _load_model_and_tokenizer():
     _model.eval()
 
 
+def is_model_loaded() -> bool:
+    """Return whether the CLIP model is already loaded in memory."""
+    return _model is not None
+
+
 def get_tag_embedding(tag: str):
     """Return the normalized CLIP text embedding of a tag, cached."""
     if tag in _tag_embeddings:
