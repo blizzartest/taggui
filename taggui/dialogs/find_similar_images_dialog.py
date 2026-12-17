@@ -41,11 +41,17 @@ def load_saved_tag_weights(settings) -> dict[str, float]:
 
 
 def load_thumbnail_icon(path: Path, size: int) -> QIcon | None:
-    """Load a scaled-down thumbnail of an image file, or None for files
-    that cannot be read as an image (e.g. videos)."""
+    """Load a scaled-down thumbnail of an image file, keeping the aspect
+    ratio so the image is never stretched, or None for files that cannot
+    be read as an image (e.g. videos)."""
     reader = QImageReader(str(path))
     reader.setAutoTransform(True)
-    reader.setScaledSize(QSize(size, size))
+    original_size = reader.size()
+    if original_size.isValid() and not original_size.isEmpty():
+        scale = min(size / original_size.width(),
+                    size / original_size.height(), 1.0)
+        reader.setScaledSize(QSize(int(original_size.width() * scale),
+                                   int(original_size.height() * scale)))
     image = reader.read()
     if image.isNull():
         return None
