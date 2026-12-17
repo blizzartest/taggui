@@ -7,7 +7,7 @@ from PySide6.QtGui import QDesktopServices, QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
                                QDoubleSpinBox, QHBoxLayout, QLabel,
                                QListWidget, QListWidgetItem, QPushButton,
-                               QScrollArea, QSizePolicy, QSpinBox,
+                               QScrollArea, QSizePolicy, QSlider, QSpinBox,
                                QSplitter, QVBoxLayout, QWidget)
 
 from models.image_list_model import ImageListModel
@@ -189,6 +189,16 @@ class FindSimilarImagesDialog(QDialog):
 
         related_layout = QHBoxLayout()
         related_layout.addWidget(QLabel('Related tags'))
+        self.related_strength_slider = QSlider(Qt.Orientation.Horizontal)
+        self.related_strength_slider.setRange(0, 100)
+        self.related_strength_slider.setSingleStep(5)
+        self.related_strength_slider.setValue(int(
+            self.settings.value(RELATED_STRENGTH_SETTINGS_KEY, 0.0,
+                                type=float) * 100))
+        self.related_strength_slider.valueChanged.connect(
+            lambda value: self.related_strength_spin_box.setValue(
+                value / 100))
+        related_layout.addWidget(self.related_strength_slider)
         self.related_strength_spin_box = create_no_wheel_spin_box(
             QDoubleSpinBox())
         self.related_strength_spin_box.setRange(0.0, 1.0)
@@ -196,6 +206,8 @@ class FindSimilarImagesDialog(QDialog):
         self.related_strength_spin_box.setValue(
             self.settings.value(RELATED_STRENGTH_SETTINGS_KEY, 0.0,
                                 type=float))
+        self.related_strength_spin_box.valueChanged.connect(
+            self.sync_related_strength_slider)
         self.related_strength_spin_box.valueChanged.connect(
             self.save_controls)
         self.related_strength_spin_box.valueChanged.connect(
@@ -359,6 +371,12 @@ class FindSimilarImagesDialog(QDialog):
                               self.related_strength_spin_box.value())
         self.settings.setValue(RELATED_METHOD_SETTINGS_KEY,
                               self.related_method_combo_box.currentText())
+
+    @Slot(float)
+    def sync_related_strength_slider(self, value: float):
+        self.related_strength_slider.blockSignals(True)
+        self.related_strength_slider.setValue(int(value * 100))
+        self.related_strength_slider.blockSignals(False)
 
     @Slot()
     def handle_related_method_changed(self):
