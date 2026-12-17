@@ -3,21 +3,27 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QIcon, QImageReader, QPixmap
-from PySide6.QtWidgets import (QDialog, QDoubleSpinBox, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
+                               QDoubleSpinBox, QHBoxLayout, QLabel,
                                QListWidget, QListWidgetItem, QPushButton,
                                QScrollArea, QSizePolicy, QSpinBox,
                                QSplitter, QVBoxLayout, QWidget)
 
 from models.image_list_model import ImageListModel
+from utils.clip_tags import compute_clip_relatedness
 from utils.image import Image
 from utils.settings import get_settings
-from utils.similar_images import find_similar_images, get_tag_idf_weights
+from utils.similar_images import (compute_cooccurrence_relatedness,
+                                  find_similar_images, get_tag_idf_weights)
 from utils.utils import pluralize
 
 TAG_WEIGHTS_SETTINGS_KEY = 'similar_images_tag_weights'
 MIN_SCORE_SETTINGS_KEY = 'similar_images_min_score'
 MAX_RESULTS_SETTINGS_KEY = 'similar_images_max_results'
+RELATED_STRENGTH_SETTINGS_KEY = 'similar_images_related_strength'
+RELATED_METHOD_SETTINGS_KEY = 'similar_images_related_method'
 GEOMETRY_SETTINGS_KEY = 'find_similar_images_dialog_geometry'
+RELATED_METHODS = ['Co-occurrence', 'CLIP']
 PREVIEW_MAX_SIZE = 480
 # The results grid aims for cells of at least this width; the actual cell
 # size scales with the window width so that the grid always fills it.
@@ -101,6 +107,7 @@ class FindSimilarImagesDialog(QDialog):
         self.idf_weights = get_tag_idf_weights(self.tag_index)
         self.saved_tag_weights = load_saved_tag_weights(self.settings)
         self.results = []
+        self.related_tags_cache: dict[tuple, dict] = {}
         self.thumbnail_icons: dict[Path, QIcon | None] = {}
         self.images_by_path = {image.path: image
                                for image in image_list_model.images}
@@ -174,6 +181,32 @@ class FindSimilarImagesDialog(QDialog):
             lambda _: self.update_results())
         controls_layout.addWidget(self.max_results_spin_box)
         panel_layout.addLayout(controls_layout)
+
+        related_layout = QHBoxLayout()
+        related_layout.addWidget(QLabel('Related tags'))
+        self.related_strength_spin_box = create_no_wheel_spin_box(
+            QDoubleSpinBox())
+        self.related_strength_spin_box.setRange(0.0, 1.0)
+        self.related_strength_spin_box.setSingleStep(0.05)
+        self.related_strength_spin_box.setValue(
+            self.settings.value(RELATED_STRENGTH_SETTINGS_KEY, 0.0,
+                                type=float))
+        self.related_strength_spin_box.valueChanged.connect(
+            self.save_controls)
+        self.related_strength_spin_box.valueChanged.connect(
+            lambda _: self.update_results())
+        related_layout.addWidget(self.related_strength_spin_box)
+        self.related_method_combo_box = QComboBox()
+        self.related_method_combo_box.addItems(RELATED_METHODS)
+        self.related_method_combo_box.setCurrentText(
+            self.settings.value(RELATED_METHOD_SETTINGS_KEY,
+                                RELATED_METHODS[0], type=str))
+        self.related_method_combo_box.currentTextChanged.connect(
+            self.save_controls)
+        self.related_method_combo_box.currentTextChanged.connect(
+            lambda _: self.update_results())
+        related_layout.addWidget(self.related_method_combo_box)
+        panel_layout.addLayout(related_layout)
 
         find_button = QPushButton('Find Similar Images')
         find_button.clicked.connect(self.update_results)
@@ -316,6 +349,34 @@ class FindSimilarImagesDialog(QDialog):
                               self.min_score_spin_box.value())
         self.settings.setValue(MAX_RESULTS_SETTINGS_KEY,
                               self.max_results_spin_box.value())
+        self.settings.setValue(RELATED_STRENGTH_SETTINGS_KEY,
+                              self.related_strength_spin_box.value())
+        self.settings.setValue(RELATED_METHOD_SETTINGS_KEY,
+                              self.related_method_combo_box.currentText())
+
+    def get_related_tags(self) -> dict | None:
+        """Compute (or reuse the cached) related-tag map for the current
+        search source, using the selected method. Returns None when the
+        related-tag strength is 0."""
+        strength = self.related_strength_spin_box.value()
+        if strength <= 0:
+            return None
+        method = self.related_method_combo_box.currentText()
+        cache_key = (self.current_source_path, method)
+        if cache_key in self.related_tags_cache:
+            return self.related_tags_cache[cache_key]
+        if method == 'CLIP':
+            self.status_label.setText('Loading CLIP model...')
+            QApplication.processEvents()
+            all_tags = {tag for tags in self.tag_index.values()
+                        for tag in tags}
+            related_tags = compute_clip_relatedness(self.current_source_tags,
+                                                     all_tags)
+        else:
+            related_tags = compute_cooccurrence_relatedness(
+                self.tag_index, self.current_source_tags)
+        self.related_tags_cache[cache_key] = related_tags
+        return related_tags
 
     def update_results(self):
         """Recompute the similar images and refill the results grid."""
@@ -324,6 +385,8 @@ class FindSimilarImagesDialog(QDialog):
             source_tags=self.current_source_tags,
             user_tag_weights=self.get_current_tag_weights(),
             idf_weights=self.idf_weights,
+            related_tags=self.get_related_tags(),
+            related_strength=self.related_strength_spin_box.value(),
             min_score=self.min_score_spin_box.value(),
             max_results=self.max_results_spin_box.value())
         self.results_list.clear()

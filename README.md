@@ -22,7 +22,8 @@ models.
 - Sorting the image list by name, creation date, modification date, tag
   count, dimensions, aspect ratio, or randomly
 - Finding similar images based on weighted tag overlap (with IDF weighting
-  so common tags matter less, and adjustable per-tag weights)
+  so common tags matter less, adjustable per-tag weights, and optional
+  related-tag matching via tag co-occurrence or CLIP text embeddings)
 ## Installation
 
 The easiest way to use the application is to download the latest release from
