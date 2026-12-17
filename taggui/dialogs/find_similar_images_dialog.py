@@ -1,8 +1,8 @@
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal, Slot
-from PySide6.QtGui import QIcon, QImageReader, QPixmap
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices, QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import (QDialog, QDoubleSpinBox, QHBoxLayout, QLabel,
                                QListWidget, QListWidgetItem, QPushButton,
                                QScrollArea, QSizePolicy, QSpinBox,
@@ -241,6 +241,10 @@ class FindSimilarImagesDialog(QDialog):
         self.go_to_image_button.setEnabled(False)
         self.go_to_image_button.clicked.connect(self.go_to_selected_image)
         buttons_layout.addWidget(self.go_to_image_button)
+        self.open_image_button = QPushButton('Open in Default App')
+        self.open_image_button.setEnabled(False)
+        self.open_image_button.clicked.connect(self.open_selected_image)
+        buttons_layout.addWidget(self.open_image_button)
         close_button = QPushButton('Close')
         close_button.clicked.connect(self.close)
         buttons_layout.addWidget(close_button)
@@ -317,8 +321,9 @@ class FindSimilarImagesDialog(QDialog):
 
     @Slot()
     def update_go_to_image_button(self):
-        self.go_to_image_button.setEnabled(
-            len(self.results_list.selectedItems()) > 0)
+        has_selection = len(self.results_list.selectedItems()) > 0
+        self.go_to_image_button.setEnabled(has_selection)
+        self.open_image_button.setEnabled(has_selection)
 
     @Slot(QListWidgetItem)
     def go_to_result_item(self, item: QListWidgetItem):
@@ -329,6 +334,13 @@ class FindSimilarImagesDialog(QDialog):
         selected_items = self.results_list.selectedItems()
         if selected_items:
             self.go_to_result_item(selected_items[0])
+
+    @Slot()
+    def open_selected_image(self):
+        selected_items = self.results_list.selectedItems()
+        if selected_items:
+            image_path = selected_items[0].data(Qt.ItemDataRole.UserRole)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(image_path)))
 
     def done(self, result):
         self.settings.setValue(GEOMETRY_SETTINGS_KEY, self.saveGeometry())
