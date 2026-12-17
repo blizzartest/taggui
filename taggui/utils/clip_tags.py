@@ -59,8 +59,8 @@ def compute_clip_relatedness(source_tags: list[str],
                               top_k: int = 20) -> dict[str, dict[str, float]]:
     """Compute semantic relatedness between each source tag and all other
     tags using CLIP text embedding cosine similarity, clamped to [0, 1]
-    so that unrelated tags get 0 and semantically close tags get partial
-    credit."""
+    and normalized per source tag so that the most similar tag gets 1,
+    making the values comparable to the co-occurrence method."""
     import torch
     source_tag_set = set(source_tags)
     other_tags = sorted(set(all_tags) - source_tag_set)
@@ -75,8 +75,11 @@ def compute_clip_relatedness(source_tags: list[str],
     for row, source_tag in enumerate(source_tags):
         sims = similarities[row].clamp(min=0.0)
         top = torch.topk(sims, min(top_k, len(other_tags)))
+        max_sim = top.values[0].item()
+        if max_sim <= 0:
+            continue
         relatedness[source_tag] = {
-            other_tags[index]: value
+            other_tags[index]: value / max_sim
             for value, index in zip(top.values.tolist(), top.indices.tolist())
             if value > 0}
     return relatedness

@@ -154,8 +154,10 @@ class FindSimilarImagesDialog(QDialog):
         self.weight_label = QLabel('Weight:')
         weight_layout.addWidget(self.weight_label)
         self.weight_spin_box = create_no_wheel_spin_box(QDoubleSpinBox())
-        self.weight_spin_box.setRange(0.0, 100.0)
+        self.weight_spin_box.setRange(-100.0, 100.0)
         self.weight_spin_box.setSingleStep(0.1)
+        self.weight_spin_box.setToolTip(
+            'Negative weights discourage images that have this tag')
         self.weight_spin_box.setEnabled(False)
         self.weight_spin_box.valueChanged.connect(
             self.handle_tag_weight_changed)
@@ -450,9 +452,17 @@ class FindSimilarImagesDialog(QDialog):
             item.setToolTip(f'{result.path.name}\n'
                             f'Shared tags: {", ".join(result.shared_tags)}')
             self.results_list.addItem(item)
+        related_strength = self.related_strength_spin_box.value()
+        related_note = ''
+        if related_strength > 0:
+            related_note = (f' (related tags: '
+                            f'{self.related_method_combo_box.currentText()}, '
+                            f'strength {related_strength:.2f})')
+        if self.clip_load_in_progress:
+            related_note += ' — loading CLIP model...'
         self.status_label.setText(
             f'{len(self.results)} similar '
-            f'{pluralize("image", len(self.results))} found.')
+            f'{pluralize("image", len(self.results))} found.{related_note}')
         self.handle_result_selected()
 
     @Slot()
