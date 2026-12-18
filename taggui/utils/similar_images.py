@@ -18,6 +18,8 @@ class SimilarImage:
     path: Path
     score: float
     shared_tags: list[str] = field(default_factory=list)
+    tag_score: float = 0.0
+    image_score: float = 0.0
 
 
 def count_tag_document_frequencies(
@@ -92,17 +94,21 @@ def find_similar_images(
         idf_weights: dict[str, float] | None = None,
         related_tags: dict[str, dict[str, float]] | None = None,
         related_strength: float = 0.0,
+        image_similarities: dict[Path, float] | None = None,
+        image_weight: float = 0.0,
         min_score: float = 0.0,
         max_results: int = 100,
         idf_exponent: float = 1.0) -> list[SimilarImage]:
     """Find images similar to the source image, ranked by score.
 
-    The score is the weighted Jaccard similarity of the tag sets:
+    The tag score is the weighted Jaccard similarity of the tag sets:
     the sum of min(weights) over shared tags divided by the sum of
     max(weights) over all tags of both images. With related_strength > 0,
     the source's tag weights are expanded with related tags (from
     `related_tags`) at a reduced weight, so images with associated tags
-    also get partial credit. The source image itself is excluded.
+    also get partial credit. With image_weight > 0, the final score is a
+    blend of the tag score and the CLIP image cosine similarity from
+    `image_similarities`. The source image itself is excluded.
     """
     if source_tags is None:
         source_tags = tag_index.get(source_path, [])
@@ -145,7 +151,11 @@ def find_similar_images(
             for tag in source_weights.keys() | candidate_weights.keys())
         if union_weight <= 0:
             continue
-        score = intersection_weight / union_weight
+        tag_score = intersection_weight / union_weight
+        image_score = (image_similarities.get(candidate_path, 0.0)
+                       if image_similarities else 0.0)
+        score = ((1.0 - image_weight) * tag_score
+                 + image_weight * image_score)
         if score <= min_score:
             continue
         results.append(SimilarImage(
@@ -155,6 +165,8 @@ def find_similar_images(
                 shared_tags,
                 key=lambda tag: min(source_weights[tag],
                                     candidate_weights[tag]),
-                reverse=True)))
+                reverse=True),
+            tag_score=tag_score,
+            image_score=image_score))
     results.sort(key=lambda result: result.score, reverse=True)
     return results[:max_results]

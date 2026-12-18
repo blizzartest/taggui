@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
                                QSplitter, QVBoxLayout, QWidget)
 
 from models.image_list_model import ImageListModel
+from utils import clip_image
 from utils.clip_tags import compute_clip_relatedness, is_model_loaded
 from utils.image import Image
 from utils.settings import get_settings
@@ -23,6 +24,7 @@ MIN_SCORE_SETTINGS_KEY = 'similar_images_min_score'
 MAX_RESULTS_SETTINGS_KEY = 'similar_images_max_results'
 RELATED_STRENGTH_SETTINGS_KEY = 'similar_images_related_strength'
 RELATED_METHOD_SETTINGS_KEY = 'similar_images_related_method'
+VISUAL_STRENGTH_SETTINGS_KEY = 'similar_images_visual_strength'
 GEOMETRY_SETTINGS_KEY = 'find_similar_images_dialog_geometry'
 RELATED_METHODS = ['Co-occurrence', 'CLIP']
 PREVIEW_MAX_SIZE = 480
@@ -95,6 +97,8 @@ class FindSimilarImagesDialog(QDialog):
 
     jump_to_image_requested = Signal(Path)
     clip_related_ready = Signal(object, object)
+    visual_sims_ready = Signal(object, object)
+    visual_progress = Signal(str)
 
     def __init__(self, parent, image_list_model: ImageListModel,
                  source_image: Image):
@@ -111,7 +115,12 @@ class FindSimilarImagesDialog(QDialog):
         self.results = []
         self.related_tags_cache: dict[tuple, dict] = {}
         self.clip_load_in_progress = False
+        self.visual_sims_cache: dict[Path, dict] = {}
+        self.visual_compute_in_progress = False
         self.clip_related_ready.connect(self.handle_clip_related_ready)
+        self.visual_sims_ready.connect(self.handle_visual_sims_ready)
+        self.visual_progress.connect(
+            lambda text: self.status_label.setText(text))
         self.thumbnail_icons: dict[Path, QIcon | None] = {}
         self.images_by_path = {image.path: image
                                for image in image_list_model.images}
@@ -224,6 +233,34 @@ class FindSimilarImagesDialog(QDialog):
             lambda _: self.handle_related_method_changed())
         related_layout.addWidget(self.related_method_combo_box)
         panel_layout.addLayout(related_layout)
+
+        visual_layout = QHBoxLayout()
+        visual_layout.addWidget(QLabel('Visual similarity'))
+        self.visual_strength_slider = QSlider(Qt.Orientation.Horizontal)
+        self.visual_strength_slider.setRange(0, 100)
+        self.visual_strength_slider.setSingleStep(5)
+        self.visual_strength_slider.setValue(int(
+            self.settings.value(VISUAL_STRENGTH_SETTINGS_KEY, 0.0,
+                                type=float) * 100))
+        self.visual_strength_slider.valueChanged.connect(
+            lambda value: self.visual_strength_spin_box.setValue(value / 100))
+        visual_layout.addWidget(self.visual_strength_slider)
+        self.visual_strength_spin_box = create_no_wheel_spin_box(
+            QDoubleSpinBox())
+        self.visual_strength_spin_box.setRange(0.0, 1.0)
+        self.visual_strength_spin_box.setSingleStep(0.05)
+        self.visual_strength_spin_box.setValue(
+            self.settings.value(VISUAL_STRENGTH_SETTINGS_KEY, 0.0, type=float))
+        self.visual_strength_spin_box.setToolTip(
+            'Blend in CLIP image embedding similarity (first use embeds all '
+            'images in the background and caches them next to tags.jsonl)')
+        self.visual_strength_spin_box.valueChanged.connect(
+            self.sync_visual_strength_slider)
+        self.visual_strength_spin_box.valueChanged.connect(self.save_controls)
+        self.visual_strength_spin_box.valueChanged.connect(
+            lambda _: self.update_results())
+        visual_layout.addWidget(self.visual_strength_spin_box)
+        panel_layout.addLayout(visual_layout)
 
         find_button = QPushButton('Find Similar Images')
         find_button.clicked.connect(self.update_results)
@@ -371,12 +408,20 @@ class FindSimilarImagesDialog(QDialog):
                               self.related_strength_spin_box.value())
         self.settings.setValue(RELATED_METHOD_SETTINGS_KEY,
                               self.related_method_combo_box.currentText())
+        self.settings.setValue(VISUAL_STRENGTH_SETTINGS_KEY,
+                              self.visual_strength_spin_box.value())
 
     @Slot(float)
     def sync_related_strength_slider(self, value: float):
         self.related_strength_slider.blockSignals(True)
         self.related_strength_slider.setValue(int(value * 100))
         self.related_strength_slider.blockSignals(False)
+
+    @Slot(float)
+    def sync_visual_strength_slider(self, value: float):
+        self.visual_strength_slider.blockSignals(True)
+        self.visual_strength_slider.setValue(int(value * 100))
+        self.visual_strength_slider.blockSignals(False)
 
     @Slot()
     def handle_related_method_changed(self):
@@ -446,8 +491,59 @@ class FindSimilarImagesDialog(QDialog):
         self.related_tags_cache[cache_key] = related_tags
         return related_tags
 
+    def get_image_similarities(self) -> tuple[dict | None, float]:
+        """Return the CLIP image similarities for the current source image
+        and the visual strength, starting the background embedding if the
+        model is ready but the similarities are not cached yet."""
+        visual_strength = self.visual_strength_spin_box.value()
+        if visual_strength <= 0:
+            return None, 0.0
+        similarities = self.visual_sims_cache.get(self.current_source_path)
+        if similarities is None:
+            self.maybe_start_visual_compute()
+            return None, 0.0
+        return similarities, visual_strength
+
+    def maybe_start_visual_compute(self):
+        """Embed all images in the directory with the CLIP vision tower in a
+        background thread (cached across sessions), then compute the
+        similarities to the current source image."""
+        if (self.visual_compute_in_progress
+                or self.current_source_path in self.visual_sims_cache):
+            return
+        self.visual_compute_in_progress = True
+        self.status_label.setText(
+            'Loading CLIP model and embedding images...')
+        QApplication.processEvents()
+        directory_path = self.image_list_model.directory_path
+        source_path = self.current_source_path
+        all_paths = list(self.tag_index.keys())
+
+        def worker():
+            try:
+                def progress(done, total):
+                    self.visual_progress.emit(
+                        f'Embedding images with CLIP: {done}/{total}')
+                similarities = clip_image.compute_image_similarities(
+                    directory_path, source_path, all_paths, progress)
+                self.visual_sims_ready.emit(source_path, similarities)
+            except Exception as error:
+                self.visual_sims_ready.emit(source_path, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(object, object)
+    def handle_visual_sims_ready(self, source_path, result):
+        self.visual_compute_in_progress = False
+        if isinstance(result, Exception):
+            self.status_label.setText(f'CLIP image embedding failed: {result}')
+            return
+        self.visual_sims_cache[source_path] = result
+        self.update_results()
+
     def update_results(self):
         """Recompute the similar images and refill the results grid."""
+        image_similarities, image_weight = self.get_image_similarities()
         self.results = find_similar_images(
             self.tag_index, self.current_source_path,
             source_tags=self.current_source_tags,
@@ -455,6 +551,8 @@ class FindSimilarImagesDialog(QDialog):
             idf_weights=self.idf_weights,
             related_tags=self.get_related_tags(),
             related_strength=self.related_strength_spin_box.value(),
+            image_similarities=image_similarities,
+            image_weight=image_weight,
             min_score=self.min_score_spin_box.value(),
             max_results=self.max_results_spin_box.value())
         self.results_list.clear()
@@ -467,8 +565,11 @@ class FindSimilarImagesDialog(QDialog):
             if icon is not None:
                 item.setIcon(icon)
             item.setData(Qt.ItemDataRole.UserRole, result.path)
-            item.setToolTip(f'{result.path.name}\n'
-                            f'Shared tags: {", ".join(result.shared_tags)}')
+            tooltip = (f'{result.path.name}\n'
+                       f'Tags: {result.tag_score * 100:.1f}% · '
+                       f'Visual: {result.image_score * 100:.1f}%\n'
+                       f'Shared tags: {", ".join(result.shared_tags)}')
+            item.setToolTip(tooltip)
             self.results_list.addItem(item)
         related_strength = self.related_strength_spin_box.value()
         related_note = ''
@@ -478,6 +579,13 @@ class FindSimilarImagesDialog(QDialog):
                             f'strength {related_strength:.2f})')
         if self.clip_load_in_progress:
             related_note += ' — loading CLIP model...'
+        if self.visual_strength_spin_box.value() > 0:
+            if self.current_source_path in self.visual_sims_cache:
+                visual_strength = self.visual_strength_spin_box.value()
+                related_note += (f' (visual: CLIP image, strength '
+                                 f'{visual_strength:.2f})')
+            else:
+                related_note += ' — embedding images with CLIP...'
         self.status_label.setText(
             f'{len(self.results)} similar '
             f'{pluralize("image", len(self.results))} found.{related_note}')

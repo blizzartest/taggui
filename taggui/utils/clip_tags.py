@@ -39,6 +39,12 @@ def is_model_loaded() -> bool:
     return _model is not None
 
 
+def get_model_and_device():
+    """Return the loaded CLIP model and its device, loading them if needed."""
+    _load_model_and_tokenizer()
+    return _model, _device
+
+
 def get_tag_embedding(tag: str):
     """Return the normalized CLIP text embedding of a tag, cached."""
     if tag in _tag_embeddings:
