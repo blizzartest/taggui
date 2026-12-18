@@ -515,7 +515,6 @@ class FindSimilarImagesDialog(QDialog):
         self.status_label.setText(
             'Loading CLIP model and embedding images...')
         QApplication.processEvents()
-        directory_path = self.image_list_model.directory_path
         source_path = self.current_source_path
         all_paths = list(self.tag_index.keys())
 
@@ -525,7 +524,7 @@ class FindSimilarImagesDialog(QDialog):
                     self.visual_progress.emit(
                         f'Embedding images with CLIP: {done}/{total}')
                 similarities = clip_image.compute_image_similarities(
-                    directory_path, source_path, all_paths, progress)
+                    source_path, all_paths, progress)
                 self.visual_sims_ready.emit(source_path, similarities)
             except Exception as error:
                 self.visual_sims_ready.emit(source_path, error)
