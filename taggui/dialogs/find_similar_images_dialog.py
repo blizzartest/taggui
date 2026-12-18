@@ -57,10 +57,12 @@ def load_saved_tag_weights(settings) -> dict[str, float]:
         return {}
 
 
-def load_thumbnail_icon(path: Path, size: int) -> QIcon | None:
-    """Load a scaled-down thumbnail of an image file, keeping the aspect
-    ratio so the image is never stretched, or None for files that cannot
-    be read as an image (e.g. videos)."""
+def load_thumbnail_image(path: Path, size: int):
+    """Load a scaled-down thumbnail of an image file as a QImage, keeping
+    the aspect ratio so the image is never stretched, or None for files
+    that cannot be read as an image (e.g. videos). QImage is used because
+    it is safe to create in a background thread; the QIcon/QPixmap must
+    be created on the GUI thread."""
     reader = QImageReader(str(path))
     reader.setAutoTransform(True)
     original_size = reader.size()
@@ -70,9 +72,7 @@ def load_thumbnail_icon(path: Path, size: int) -> QIcon | None:
         reader.setScaledSize(QSize(int(original_size.width() * scale),
                                    int(original_size.height() * scale)))
     image = reader.read()
-    if image.isNull():
-        return None
-    return QIcon(QPixmap.fromImage(image))
+    return None if image.isNull() else image
 
 
 class WheelEventIgnorer(QObject):
@@ -109,7 +109,7 @@ class FindSimilarImagesDialog(QDialog):
     visual_progress = Signal(str)
     search_batch_ready = Signal(list, int)
     search_done = Signal(int, int)
-    thumbnail_ready = Signal(int, object, int)
+    thumbnail_ready = Signal(int, object, int, object)
 
     def __init__(self, parent, image_list_model: ImageListModel,
                  source_image: Image):
@@ -203,8 +203,6 @@ class FindSimilarImagesDialog(QDialog):
         self.min_score_spin_box.setValue(
             self.settings.value(MIN_SCORE_SETTINGS_KEY, 0.0, type=float))
         self.min_score_spin_box.valueChanged.connect(self.save_controls)
-        self.min_score_spin_box.valueChanged.connect(
-            lambda _: self.update_results())
         controls_layout.addWidget(self.min_score_spin_box)
         controls_layout.addWidget(QLabel('Max results'))
         self.max_results_spin_box = create_no_wheel_spin_box(QSpinBox())
@@ -212,8 +210,6 @@ class FindSimilarImagesDialog(QDialog):
         self.max_results_spin_box.setValue(
             self.settings.value(MAX_RESULTS_SETTINGS_KEY, 100, type=int))
         self.max_results_spin_box.valueChanged.connect(self.save_controls)
-        self.max_results_spin_box.valueChanged.connect(
-            lambda _: self.update_results())
         controls_layout.addWidget(self.max_results_spin_box)
         panel_layout.addLayout(controls_layout)
 
@@ -241,8 +237,6 @@ class FindSimilarImagesDialog(QDialog):
         self.related_strength_spin_box.valueChanged.connect(
             self.save_controls)
         self.related_strength_spin_box.valueChanged.connect(
-            lambda _: self.update_results())
-        self.related_strength_spin_box.valueChanged.connect(
             lambda _: self.mark_custom_preset())
         related_layout.addWidget(self.related_strength_spin_box)
         self.related_method_combo_box = QComboBox()
@@ -253,7 +247,7 @@ class FindSimilarImagesDialog(QDialog):
         self.related_method_combo_box.currentTextChanged.connect(
             self.save_controls)
         self.related_method_combo_box.currentTextChanged.connect(
-            lambda _: self.handle_related_method_changed())
+            lambda _: self.mark_custom_preset())
         related_layout.addWidget(self.related_method_combo_box)
         panel_layout.addLayout(related_layout)
 
@@ -280,8 +274,6 @@ class FindSimilarImagesDialog(QDialog):
         self.visual_strength_spin_box.valueChanged.connect(
             self.sync_visual_strength_slider)
         self.visual_strength_spin_box.valueChanged.connect(self.save_controls)
-        self.visual_strength_spin_box.valueChanged.connect(
-            lambda _: self.update_results())
         self.visual_strength_spin_box.valueChanged.connect(
             lambda _: self.mark_custom_preset())
         visual_layout.addWidget(self.visual_strength_spin_box)
@@ -477,7 +469,6 @@ class FindSimilarImagesDialog(QDialog):
             self.saved_tag_weights[tag] = weight
         self.settings.setValue(TAG_WEIGHTS_SETTINGS_KEY,
                                json.dumps(self.saved_tag_weights))
-        self.update_results()
 
     @Slot()
     def reset_all_tag_weights(self):
@@ -533,11 +524,6 @@ class FindSimilarImagesDialog(QDialog):
             self.preset_combo_box.setCurrentText('Custom')
 
     @Slot()
-    def handle_related_method_changed(self):
-        self.update_results()
-        if self.related_method_combo_box.currentText() == 'CLIP':
-            self.maybe_start_clip_load()
-
     def maybe_start_clip_load(self):
         """Start loading the CLIP model in the background (downloading it on
         first use) so that the interface stays responsive and the status
@@ -717,15 +703,21 @@ class FindSimilarImagesDialog(QDialog):
             for row, path in rows_and_paths:
                 if generation != self.search_generation:
                     return
-                icon = load_thumbnail_icon(path, THUMBNAIL_LOAD_SIZE)
-                self.thumbnail_icons[path] = icon
-                self.thumbnail_ready.emit(row, icon, generation)
+                image = load_thumbnail_image(path, THUMBNAIL_LOAD_SIZE)
+                self.thumbnail_ready.emit(row, image, generation, path)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    @Slot(int, object, int)
-    def handle_thumbnail_ready(self, row: int, icon, generation: int):
-        if generation != self.search_generation or icon is None:
+    @Slot(int, object, int, object)
+    def handle_thumbnail_ready(self, row: int, image, generation: int,
+                               path: Path):
+        """Convert the decoded QImage to a QIcon on the GUI thread (QPixmap
+        is not thread-safe) and set it on the result row."""
+        if generation != self.search_generation:
+            return
+        icon = QIcon(QPixmap.fromImage(image)) if image is not None else None
+        self.thumbnail_icons[path] = icon
+        if icon is None:
             return
         item = self.results_list.item(row)
         if item is not None:
