@@ -751,7 +751,8 @@ class FindSimilarImagesDialog(QDialog):
             else:
                 related_note += ' — embedding images with CLIP...'
         self.status_label.setText(
-            f'{count} similar {pluralize("image", count)} found.{related_note}')
+            f'{count} similar {pluralize("image", count)} '
+            f'found.{related_note}')
 
     @Slot()
     def handle_result_selected(self):
