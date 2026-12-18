@@ -13,6 +13,7 @@ from dialogs.batch_reorder_tags_dialog import BatchReorderTagsDialog
 from dialogs.export_metadata_dialog import ExportMetadataDialog
 from dialogs.find_and_replace_dialog import FindAndReplaceDialog
 from dialogs.find_duplicate_images_dialog import FindDuplicateImagesDialog
+from dialogs.find_similar_images_dialog import FindSimilarImagesDialog
 from dialogs.load_previous_directory_dialog import LoadPreviousDirectoryDialog
 from dialogs.settings_dialog import SettingsDialog
 from models.image_list_model import ImageListModel
@@ -374,6 +375,51 @@ class MainWindow(QMainWindow):
             self.handle_images_deleted(
                 find_duplicate_images_dialog.deleted_image_paths)
 
+    @Slot()
+    def show_find_similar_images_dialog(self):
+        """Find images similar to the single selected image based on weighted
+        tag overlap. Works in all load modes, including tags-only mode."""
+        if not self.directory_path:
+            message_box = QMessageBox()
+            message_box.setWindowTitle('Find Similar Images')
+            message_box.setIcon(QMessageBox.Icon.Information)
+            message_box.setText('Please load a directory first.')
+            message_box.exec()
+            return
+        selected_images = self.image_list.list_view.get_selected_images()
+        if len(selected_images) != 1:
+            return
+        find_similar_images_dialog = FindSimilarImagesDialog(
+            parent=self, image_list_model=self.image_list_model,
+            source_image=selected_images[0])
+        find_similar_images_dialog.jump_to_image_requested.connect(
+            self.jump_to_image)
+        find_similar_images_dialog.exec()
+
+    @Slot(Path)
+    def jump_to_image(self, image_path: Path):
+        """Select an image in the image list, loading it first if necessary."""
+        if self.image_list_model.load_mode == 'tags_only':
+            # In tags-only mode only the images matching the filter are
+            # loaded, so filter by the file name to load the target image.
+            escaped_name = (image_path.name.replace('\\', '\\\\')
+                            .replace('"', r'\"').replace("'", r"\'"))
+            self.image_list.filter_line_edit.setText(f'name:"{escaped_name}"')
+            self.set_image_list_filter()
+            return
+        # In the other load modes all images are loaded, but an active filter
+        # may hide the target image, so clear the filter first.
+        if self.proxy_image_list_model.filter is not None:
+            self.image_list.filter_line_edit.clear()
+            self.set_image_list_filter()
+        for row in range(self.proxy_image_list_model.rowCount()):
+            proxy_index = self.proxy_image_list_model.index(row, 0)
+            image = proxy_index.data(Qt.ItemDataRole.UserRole)
+            if image and image.path == image_path:
+                self.image_list.list_view.setCurrentIndex(proxy_index)
+                self.image_list.list_view.scrollTo(proxy_index)
+                break
+
     def set_theme(self, theme_name: str):
         """Apply the selected theme and remember it in the settings."""
         self.settings.setValue('theme', theme_name)
@@ -476,6 +522,11 @@ class MainWindow(QMainWindow):
         find_duplicate_images_action.triggered.connect(
             self.show_find_duplicate_images_dialog)
         edit_menu.addAction(find_duplicate_images_action)
+        find_similar_images_action = QAction('Find Similar Images...',
+                                              parent=self)
+        find_similar_images_action.triggered.connect(
+            self.show_find_similar_images_dialog)
+        edit_menu.addAction(find_similar_images_action)
         remove_empty_tags_action = QAction('Remove Empty Tags', parent=self)
         remove_empty_tags_action.setShortcut(QKeySequence('Ctrl+E'))
         remove_empty_tags_action.triggered.connect(
@@ -676,6 +727,8 @@ class MainWindow(QMainWindow):
             self.reload_directory)
         self.image_list.list_view.images_deleted.connect(
             self.handle_images_deleted)
+        self.image_list.list_view.find_similar_images_requested.connect(
+            self.show_find_similar_images_dialog)
         self.image_list.list_view.tags_paste_requested.connect(
             self.image_list_model.add_tags)
         # Connecting the signal directly without `isVisible()` causes the menu
