@@ -27,6 +27,13 @@ RELATED_METHOD_SETTINGS_KEY = 'similar_images_related_method'
 VISUAL_STRENGTH_SETTINGS_KEY = 'similar_images_visual_strength'
 GEOMETRY_SETTINGS_KEY = 'find_similar_images_dialog_geometry'
 RELATED_METHODS = ['Co-occurrence', 'CLIP']
+# Presets set the related-tag strength and the visual similarity strength.
+PRESETS = {
+    'Visual-first': (0.3, 0.6),
+    'Tag-first': (0.3, 0.1),
+    'Exact tags': (0.0, 0.0),
+    'Fuzzy tags': (0.8, 0.0),
+}
 PREVIEW_MAX_SIZE = 480
 # The results grid aims for cells of at least this width; the actual cell
 # size scales with the window width so that the grid always fills it.
@@ -113,6 +120,7 @@ class FindSimilarImagesDialog(QDialog):
         self.idf_weights = get_tag_idf_weights(self.tag_index)
         self.saved_tag_weights = load_saved_tag_weights(self.settings)
         self.results = []
+        self.applying_preset = False
         self.related_tags_cache: dict[tuple, dict] = {}
         self.clip_load_in_progress = False
         self.visual_sims_cache: dict[Path, dict] = {}
@@ -226,6 +234,8 @@ class FindSimilarImagesDialog(QDialog):
             self.save_controls)
         self.related_strength_spin_box.valueChanged.connect(
             lambda _: self.update_results())
+        self.related_strength_spin_box.valueChanged.connect(
+            lambda _: self.mark_custom_preset())
         related_layout.addWidget(self.related_strength_spin_box)
         self.related_method_combo_box = QComboBox()
         self.related_method_combo_box.addItems(RELATED_METHODS)
@@ -264,8 +274,20 @@ class FindSimilarImagesDialog(QDialog):
         self.visual_strength_spin_box.valueChanged.connect(self.save_controls)
         self.visual_strength_spin_box.valueChanged.connect(
             lambda _: self.update_results())
+        self.visual_strength_spin_box.valueChanged.connect(
+            lambda _: self.mark_custom_preset())
         visual_layout.addWidget(self.visual_strength_spin_box)
         panel_layout.addLayout(visual_layout)
+
+        preset_layout = QHBoxLayout()
+        preset_layout.addWidget(QLabel('Preset'))
+        self.preset_combo_box = QComboBox()
+        self.preset_combo_box.addItems(['Custom', *PRESETS.keys()])
+        self.preset_combo_box.currentTextChanged.connect(
+            self.handle_preset_changed)
+        preset_layout.addWidget(self.preset_combo_box)
+        preset_layout.addStretch()
+        panel_layout.addLayout(preset_layout)
 
         find_button = QPushButton('Find Similar Images')
         find_button.clicked.connect(self.update_results)
@@ -483,6 +505,24 @@ class FindSimilarImagesDialog(QDialog):
         self.visual_strength_slider.blockSignals(True)
         self.visual_strength_slider.setValue(int(value * 100))
         self.visual_strength_slider.blockSignals(False)
+
+    @Slot(str)
+    def handle_preset_changed(self, name: str):
+        """Apply a preset by setting the related-tag and visual strength."""
+        if name not in PRESETS:
+            return
+        related_strength, visual_strength = PRESETS[name]
+        self.applying_preset = True
+        self.related_strength_spin_box.setValue(related_strength)
+        self.visual_strength_spin_box.setValue(visual_strength)
+        self.applying_preset = False
+
+    def mark_custom_preset(self):
+        """Switch the preset dropdown to Custom when a strength is changed
+        manually."""
+        if (not self.applying_preset
+                and self.preset_combo_box.currentText() != 'Custom'):
+            self.preset_combo_box.setCurrentText('Custom')
 
     @Slot()
     def handle_related_method_changed(self):
