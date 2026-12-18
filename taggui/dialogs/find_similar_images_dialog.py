@@ -6,9 +6,9 @@ from PySide6.QtCore import QEvent, QObject, QSize, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
                                QDoubleSpinBox, QHBoxLayout, QLabel,
-                               QListWidget, QListWidgetItem, QPushButton,
-                               QScrollArea, QSizePolicy, QSlider, QSpinBox,
-                               QSplitter, QVBoxLayout, QWidget)
+                               QListWidget, QListWidgetItem, QMenu,
+                               QPushButton, QScrollArea, QSizePolicy, QSlider,
+                               QSpinBox, QSplitter, QVBoxLayout, QWidget)
 
 from models.image_list_model import ImageListModel
 from utils import clip_image
@@ -172,6 +172,11 @@ class FindSimilarImagesDialog(QDialog):
             self.handle_tag_weight_changed)
         weight_layout.addWidget(self.weight_spin_box)
         weight_layout.addStretch()
+        reset_weights_button = QPushButton('Reset All Tag Weights')
+        reset_weights_button.setToolTip(
+            'Reset the weights of all tags back to 1.0')
+        reset_weights_button.clicked.connect(self.reset_all_tag_weights)
+        weight_layout.addWidget(reset_weights_button)
         panel_layout.addLayout(weight_layout)
 
         controls_layout = QHBoxLayout()
@@ -306,12 +311,58 @@ class FindSimilarImagesDialog(QDialog):
         self.results_list.setUniformItemSizes(True)
         self.results_list.setSpacing(GRID_SPACING)
         self.results_list.setSelectionMode(
-            QListWidget.SelectionMode.SingleSelection)
+            QListWidget.SelectionMode.ExtendedSelection)
         self.results_list.itemDoubleClicked.connect(self.go_to_result_item)
         self.results_list.itemSelectionChanged.connect(
             self.handle_result_selected)
+        self.results_list.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu)
+        self.results_list.customContextMenuRequested.connect(
+            self.show_results_context_menu)
         self.update_grid_size()
         return self.results_list
+
+    def get_selected_result_paths(self) -> list[Path]:
+        return [item.data(Qt.ItemDataRole.UserRole)
+                for item in self.results_list.selectedItems()]
+
+    @Slot(object)
+    def show_results_context_menu(self, position):
+        """Show the same context menu options as the main image list grid
+        for the selected result thumbnails."""
+        selected_paths = self.get_selected_result_paths()
+        menu = QMenu(self.results_list)
+        menu.addAction('Select All', self.results_list.selectAll)
+        menu.addSeparator()
+        count = len(selected_paths)
+        menu.addAction(f'Copy {pluralize("File Name", count)}',
+                       self.copy_result_file_names)
+        menu.addAction(f'Copy {pluralize("Path", count)}',
+                       self.copy_result_paths)
+        menu.addAction(f'Copy {pluralize("Tag Set", count)}',
+                       self.copy_result_tags)
+        menu.addSeparator()
+        menu.addAction('Open in Default App', self.open_selected_images)
+        menu.exec_(self.results_list.viewport().mapToGlobal(position))
+
+    def copy_result_file_names(self):
+        QApplication.clipboard().setText(
+            '\n'.join(path.name for path in self.get_selected_result_paths()))
+
+    def copy_result_paths(self):
+        QApplication.clipboard().setText(
+            '\n'.join(str(path) for path in self.get_selected_result_paths()))
+
+    def copy_result_tags(self):
+        tag_separator = self.image_list_model.tag_separator
+        QApplication.clipboard().setText('\n'.join(
+            tag_separator.join(self.tag_index.get(path, []))
+            for path in self.get_selected_result_paths()))
+
+    @Slot()
+    def open_selected_images(self):
+        for path in self.get_selected_result_paths():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def update_grid_size(self):
         """Scale the grid cells so that the results grid always fills the
@@ -396,6 +447,16 @@ class FindSimilarImagesDialog(QDialog):
             self.saved_tag_weights[tag] = weight
         self.settings.setValue(TAG_WEIGHTS_SETTINGS_KEY,
                                json.dumps(self.saved_tag_weights))
+        self.update_results()
+
+    @Slot()
+    def reset_all_tag_weights(self):
+        """Reset all saved per-tag weights to 1.0 and refresh the results."""
+        self.saved_tag_weights.clear()
+        self.settings.setValue(TAG_WEIGHTS_SETTINGS_KEY, '{}')
+        self.weight_spin_box.blockSignals(True)
+        self.weight_spin_box.setValue(1.0)
+        self.weight_spin_box.blockSignals(False)
         self.update_results()
 
     @Slot()
