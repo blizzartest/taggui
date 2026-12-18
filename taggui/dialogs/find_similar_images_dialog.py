@@ -44,6 +44,7 @@ SCORE_TEXT_HEIGHT = 24
 # current grid cell size when rendering, so resizing the window does not
 # require reloading the images.
 THUMBNAIL_LOAD_SIZE = 256
+SEARCH_BATCH_SIZE = 50
 
 
 def load_saved_tag_weights(settings) -> dict[str, float]:
@@ -106,6 +107,9 @@ class FindSimilarImagesDialog(QDialog):
     clip_related_ready = Signal(object, object)
     visual_sims_ready = Signal(object, object)
     visual_progress = Signal(str)
+    search_batch_ready = Signal(list, int)
+    search_done = Signal(int, int)
+    thumbnail_ready = Signal(int, object, int)
 
     def __init__(self, parent, image_list_model: ImageListModel,
                  source_image: Image):
@@ -120,6 +124,7 @@ class FindSimilarImagesDialog(QDialog):
         self.idf_weights = get_tag_idf_weights(self.tag_index)
         self.saved_tag_weights = load_saved_tag_weights(self.settings)
         self.results = []
+        self.search_generation = 0
         self.applying_preset = False
         self.related_tags_cache: dict[tuple, dict] = {}
         self.clip_load_in_progress = False
@@ -129,6 +134,9 @@ class FindSimilarImagesDialog(QDialog):
         self.visual_sims_ready.connect(self.handle_visual_sims_ready)
         self.visual_progress.connect(
             lambda text: self.status_label.setText(text))
+        self.search_batch_ready.connect(self.handle_search_batch)
+        self.search_done.connect(self.handle_search_done)
+        self.thumbnail_ready.connect(self.handle_thumbnail_ready)
         self.thumbnail_icons: dict[Path, QIcon | None] = {}
         self.images_by_path = {image.path: image
                                for image in image_list_model.images}
@@ -642,10 +650,14 @@ class FindSimilarImagesDialog(QDialog):
         self.update_results()
 
     def update_results(self):
-        """Recompute the similar images and refill the results grid."""
+        """Start a background search and stream the results into the grid
+        in batches. A generation counter discards results of stale searches."""
+        self.search_generation += 1
+        generation = self.search_generation
         image_similarities, image_weight = self.get_image_similarities()
-        self.results = find_similar_images(
-            self.tag_index, self.current_source_path,
+        search_params = dict(
+            tag_index=self.tag_index,
+            source_path=self.current_source_path,
             source_tags=self.current_source_tags,
             user_tag_weights=self.get_current_tag_weights(),
             idf_weights=self.idf_weights,
@@ -655,22 +667,74 @@ class FindSimilarImagesDialog(QDialog):
             image_weight=image_weight,
             min_score=self.min_score_spin_box.value(),
             max_results=self.max_results_spin_box.value())
+        self.results = []
         self.results_list.clear()
-        for result in self.results:
-            icon = self.thumbnail_icons.get(result.path)
-            if icon is None and result.path not in self.thumbnail_icons:
-                icon = load_thumbnail_icon(result.path, THUMBNAIL_LOAD_SIZE)
-                self.thumbnail_icons[result.path] = icon
+        self.status_label.setText('Searching...')
+        self.handle_result_selected()
+
+        def worker():
+            results = find_similar_images(**search_params)
+            for start in range(0, len(results), SEARCH_BATCH_SIZE):
+                if generation != self.search_generation:
+                    return
+                self.search_batch_ready.emit(
+                    results[start:start + SEARCH_BATCH_SIZE], generation)
+            if generation == self.search_generation:
+                self.search_done.emit(generation, len(results))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(list, int)
+    def handle_search_batch(self, batch: list, generation: int):
+        """Append a batch of results to the grid and queue the thumbnail
+        decoding for it in the background."""
+        if generation != self.search_generation:
+            return
+        rows_and_paths = []
+        for result in batch:
+            self.results.append(result)
+            row = self.results_list.count()
             item = QListWidgetItem(f'{result.score * 100:.1f}%')
+            item.setData(Qt.ItemDataRole.UserRole, result.path)
+            item.setToolTip(
+                f'{result.path.name}\n'
+                f'Tags: {result.tag_score * 100:.1f}% · '
+                f'Visual: {result.image_score * 100:.1f}%\n'
+                f'Shared tags: {", ".join(result.shared_tags)}')
+            self.results_list.addItem(item)
+            icon = self.thumbnail_icons.get(result.path)
             if icon is not None:
                 item.setIcon(icon)
-            item.setData(Qt.ItemDataRole.UserRole, result.path)
-            tooltip = (f'{result.path.name}\n'
-                       f'Tags: {result.tag_score * 100:.1f}% · '
-                       f'Visual: {result.image_score * 100:.1f}%\n'
-                       f'Shared tags: {", ".join(result.shared_tags)}')
-            item.setToolTip(tooltip)
-            self.results_list.addItem(item)
+            elif result.path not in self.thumbnail_icons:
+                rows_and_paths.append((row, result.path))
+        if rows_and_paths:
+            self.load_thumbnails_async(rows_and_paths, generation)
+
+    def load_thumbnails_async(self, rows_and_paths: list, generation: int):
+        """Decode thumbnails for the given rows in a background thread and
+        set them on the items as they become ready."""
+        def worker():
+            for row, path in rows_and_paths:
+                if generation != self.search_generation:
+                    return
+                icon = load_thumbnail_icon(path, THUMBNAIL_LOAD_SIZE)
+                self.thumbnail_icons[path] = icon
+                self.thumbnail_ready.emit(row, icon, generation)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(int, object, int)
+    def handle_thumbnail_ready(self, row: int, icon, generation: int):
+        if generation != self.search_generation or icon is None:
+            return
+        item = self.results_list.item(row)
+        if item is not None:
+            item.setIcon(icon)
+
+    @Slot(int, int)
+    def handle_search_done(self, generation: int, count: int):
+        if generation != self.search_generation:
+            return
         related_strength = self.related_strength_spin_box.value()
         related_note = ''
         if related_strength > 0:
@@ -687,9 +751,7 @@ class FindSimilarImagesDialog(QDialog):
             else:
                 related_note += ' — embedding images with CLIP...'
         self.status_label.setText(
-            f'{len(self.results)} similar '
-            f'{pluralize("image", len(self.results))} found.{related_note}')
-        self.handle_result_selected()
+            f'{count} similar {pluralize("image", count)} found.{related_note}')
 
     @Slot()
     def handle_result_selected(self):
